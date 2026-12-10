@@ -1,0 +1,62 @@
+{
+	"name": "@mrwinston/fibers",
+	"version": "0.2.1",
+	"description": "Fibers for stock Node.js 24/26 on x64 Linux: node-fibers' native core (libcoro, one OS thread) with a promise-based API (Fiber.run / Fiber.await)",
+	"type": "module",
+	"main": "dist/index.cjs",
+	"types": "dist/index.d.cts",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.cts",
+			"import": "./dist/index.js",
+			"require": "./dist/index.cjs"
+		},
+		"./package.json": "./package.json"
+	},
+	"files": [
+		"binding.gyp",
+		"dist/",
+		"native/",
+		"scripts/install.mjs",
+		"prebuilds/",
+		"README.md",
+		"LICENSE"
+	],
+	"scripts": {
+		"install": "node scripts/install.mjs",
+		"typecheck": "tsc --noEmit",
+		"build:js": "tsdown",
+		"build:native": "node-gyp rebuild",
+		"build": "npm run typecheck && npm run build:js && npm run build:native",
+		"prebuilds": "node scripts/build-prebuilds.mjs",
+		"test": "node --expose-gc --test \"test/*.test.mjs\"",
+		"test:stress": "node scripts/test-stress.mjs"
+	},
+	"engines": {
+		"node": ">=24"
+	},
+	"gypfile": true,
+	"keywords": [
+		"fibers",
+		"coroutines",
+		"sync",
+		"async",
+		"v8",
+		"meteor"
+	],
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/mister-winston/node-fibers.git"
+	},
+	"publishConfig": {
+		"access": "public"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "^2.6.8",
+		"@types/node": "^24.19.2",
+		"node-gyp": "^13.1.0",
+		"tsdown": "^0.23.7",
+		"typescript": "^7.1.0-beta"
+	}
+}

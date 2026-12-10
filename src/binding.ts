@@ -1,0 +1,78 @@
+// Loads the native core (see native/), once per process.
+
+import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join as joinPath } from "node:path";
+import { codedError } from "./errors.ts";
+import type { FiberStats } from "./types.ts";
+
+/**
+ * `true`: the environment is shutting down and the native core has asked V8 to terminate this
+ * fiber. The caller must not go on (see waitForTermination in index.ts).
+ */
+export type FiberEnding = true | undefined;
+
+export interface Binding {
+	/** Runs `fn` in a new fiber now, until it suspends or ends. */
+	start(fn: () => void): void;
+	/**
+	 * Calls `register(id, generation)` and suspends the current fiber until
+	 * `resume(id, generation)` is called. Returns `true` when it did not wait because the fiber
+	 * is being ended (see `FiberEnding`).
+	 */
+	suspend(register: (id: number, generation: number) => void): FiberEnding;
+	/** Continues the fiber at the suspend() that got these numbers (once). */
+	resume(id: number, generation: number): void;
+	/**
+	 * Throws what suspend() would throw where suspending is refused; nothing outside a fiber.
+	 * Returns `true` when the fiber is being ended (see `FiberEnding`).
+	 */
+	checkSuspend(): FiberEnding;
+	inFiber(): boolean;
+	setStackSize(bytes: number): void;
+	setPoolSize(count: number): void;
+	stats(): FiberStats;
+	tlsLayout(): string;
+}
+
+// One copy per process: two copies would each swap V8's thread-locals and guard
+// AsyncLocalStorage on their own.
+const loadedKey = Symbol.for("fibers.loaded");
+const loadedFrom = (globalThis as Record<symbol, unknown>)[loadedKey];
+
+if (loadedFrom !== undefined) {
+	throw codedError(
+		new Error(
+			`fibers is already loaded from ${String(loadedFrom)}; a second copy ` +
+				`(${import.meta.filename}) in the same process is not supported. Make sure only one ` +
+				"copy is installed (npm ls @mrwinston/fibers).",
+		),
+		"ERR_FIBER_ALREADY_LOADED",
+	);
+}
+
+if (process.platform !== "linux" || process.arch !== "x64") {
+	throw codedError(
+		new Error(
+			`fibers supports x64 Linux only (this is ${process.platform}-${process.arch})`,
+		),
+		"ERR_FIBER_UNSUPPORTED_PLATFORM",
+	);
+}
+
+const prebuilt = joinPath(
+	import.meta.dirname,
+	"..",
+	"prebuilds",
+	`${process.platform}-${process.arch}`,
+	`node-${process.versions.modules}`,
+	"fibers.node",
+);
+
+export const binding: Binding = createRequire(import.meta.url)(
+	existsSync(prebuilt)
+		? prebuilt
+		: joinPath(import.meta.dirname, "..", "build", "Release", "fibers.node"),
+);
+
+Object.defineProperty(globalThis, loadedKey, { value: import.meta.filename });

@@ -1,0 +1,1 @@
+libcoro as vendored by laverdet/node-fibers at commit 4c9e83ee329a24e635845382940e1c3066714082 (src/libcoro). Changed in coro.c coro_stack_alloc, marked "fibers:": MAP_STACK | MAP_NORESERVE on Linux, and a failed guard-page mprotect fails the allocation.

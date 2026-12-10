@@ -1,0 +1,257 @@
+// See coroutine.h. Derived from node-fibers' src/coroutine.cc (laverdet/node-fibers, MIT).
+//
+// - transfer() saves and loads V8's thread-locals (tls.cc) around the libcoro switch.
+// - State is per JS thread (thread_local), so fibers work in workers.
+// - coro_create is serialized: libcoro passes its arguments to the new stack through
+//   process-wide statics.
+// - Finished coroutines are never deleted: each keeps the V8 thread id it got the first time
+//   (the last transfer of finish() saves it in fls_data), so V8's thread ids are reused. V8
+//   hands them out from a process-wide counter and dies after 2^31; reusing them bounds the
+//   number by the peak number of live fibers.
+// - Up to pool_size finished coroutines keep their stack (parked in finish(), resumed there when
+//   reused). Beyond that, a finished coroutine releases its stack's pages: they are replaced by
+//   an inaccessible, uncommitted mapping at the same address (memory and commit charge go back;
+//   address space and the mapping stay). Reused, it makes the range writable again and starts
+//   from trampoline(). A coroutine's stack never moves, so V8's data for its thread id (the
+//   stack limit that StackGuard stored, PerIsolateThreadData) stays valid and is never
+//   discarded: DiscardThreadSpecificMetadata would leave V8's CpuSampler with a dangling
+//   pointer to it.
+#include "coroutine.h"
+#include <assert.h>
+#include <sys/mman.h>
+
+#include <atomic>
+#include <mutex>
+#include <vector>
+using namespace std;
+
+namespace {
+struct ThreadState {
+	Coroutine* current = NULL;
+	vector<Coroutine*> fiber_pool;  // finished, with a stack (parked in finish())
+	vector<Coroutine*> released;    // finished, stack pages released (same address)
+	vector<Coroutine*> all;  // every coroutine created on this thread (freed at shutdown)
+	Coroutine* release_me = NULL;
+};
+thread_local ThreadState tl;
+
+// In sizeof(void*). 2 MiB: 1 MiB for JS (about the main thread's default depth), 1 MiB kept for
+// C++ frames (see RunFiber in fibers.cc).
+size_t stack_size = 2 * 1024 * 1024 / sizeof(void*);
+std::mutex coro_create_mutex;
+std::atomic<bool> any_created{false};
+}
+
+thread_local size_t Coroutine::pool_size = 120;
+
+/**
+ * Coroutine class definition
+ */
+std::string Coroutine::init(v8::Isolate* isolate) {
+	return fibers::InitTls(isolate);
+}
+
+void Coroutine::shutdown() {
+	for (Coroutine* coro : tl.all) {
+		delete coro;
+	}
+	tl.all.clear();
+	tl.fiber_pool.clear();
+	tl.released.clear();
+	tl.release_me = NULL;
+}
+
+Coroutine& Coroutine::current() {
+	if (!tl.current) {
+		tl.current = new Coroutine;
+	}
+	return *tl.current;
+}
+
+bool Coroutine::set_stack_size(unsigned int size) {
+	if (any_created.load()) {
+		return false;
+	}
+	stack_size = size;
+	return true;
+}
+
+size_t Coroutine::stack_size_bytes() {
+	return stack_size * sizeof(void*);
+}
+
+size_t Coroutine::coroutines_created() {
+	return tl.all.size();
+}
+
+size_t Coroutine::pooled() {
+	return tl.fiber_pool.size();
+}
+
+size_t Coroutine::released() {
+	return tl.released.size();
+}
+
+bool Coroutine::finishing_releases_stack() {
+	return tl.fiber_pool.size() >= pool_size;
+}
+
+void Coroutine::trampoline(void* that) {
+	while (true) {
+		static_cast<Coroutine*>(that)->entry(const_cast<void*>(static_cast<Coroutine*>(that)->arg));
+	}
+}
+
+Coroutine::Coroutine() :
+	entry(NULL),
+	arg(NULL) {
+	stack.sptr = NULL;
+	coro_create(&context, NULL, NULL, NULL, 0);
+}
+
+Coroutine::Coroutine(entry_t& entry, void* arg) :
+	entry(entry),
+	arg(arg) {
+	stack.sptr = NULL;
+}
+
+Coroutine::~Coroutine() {
+	if (stack.sptr) {
+		coro_stack_free(&stack);
+	}
+	(void)coro_destroy(&context);
+}
+
+Coroutine* Coroutine::create_fiber(entry_t* entry, void* arg) {
+	if (!tl.fiber_pool.empty()) {
+		Coroutine* fiber = tl.fiber_pool.back();
+		tl.fiber_pool.pop_back();
+		fiber->reset(entry, arg);
+		return fiber;
+	}
+	if (!tl.released.empty()) {
+		// Keeps its V8 thread id and its stack's address; starts from the trampoline.
+		Coroutine* fiber = tl.released.back();
+		if (!fiber->reacquire_stack()) {
+			return NULL;
+		}
+		tl.released.pop_back();
+		fiber->reset(entry, arg);
+		return fiber;
+	}
+	any_created.store(true);
+	Coroutine* coro = new Coroutine(*entry, arg);
+	if (!coro->allocate_stack()) {
+		delete coro;
+		return NULL;
+	}
+	fibers::InitTls(&coro->fls_data, coro->top());
+	tl.all.push_back(coro);
+	return coro;
+}
+
+// A stack is touched a few pages at a time, from the top. With transparent huge pages set to
+// "always" (the default of several distributions), the first page fault in a stack that happens
+// to start on a 2 MiB boundary gets a whole huge page: 2 MiB of memory for a fiber that needs a
+// few KiB. With the default stack size, 1 stack in 32 starts on such a boundary. The call fails
+// where the kernel has no huge pages, which is fine.
+static void no_huge_pages(coro_stack& stack) {
+	(void)madvise(stack.sptr, stack.ssze, MADV_NOHUGEPAGE);
+}
+
+// A new stack, with a context that starts at trampoline().
+bool Coroutine::allocate_stack() {
+	if (!coro_stack_alloc(&stack, stack_size)) {
+		stack.sptr = NULL;
+		return false;
+	}
+	no_huge_pages(stack);
+	start_context();
+	return true;
+}
+
+void Coroutine::start_context() {
+	std::lock_guard<std::mutex> lock(coro_create_mutex);
+	coro_create(&context, trampoline, this, stack.sptr, stack.ssze);
+}
+
+// Gives the pages of a finished coroutine's stack (not the current one) back to the OS: a fresh
+// inaccessible mapping replaces them, which also drops the commit charge. The guard pages below
+// are inaccessible too, so the kernel can merge both into one mapping. On failure the pages stay:
+// the stack is still usable, it just keeps its memory.
+void Coroutine::release_stack() {
+	void* p = mmap(stack.sptr, stack.ssze, PROT_NONE,
+		MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+	if (p == MAP_FAILED) {
+		(void)madvise(stack.sptr, stack.ssze, MADV_DONTNEED);
+	}
+}
+
+// Makes a released stack usable again (zero-filled pages, faulted in as they are touched) and
+// restarts its context at trampoline(). Fails (stack stays released) when the kernel refuses:
+// commit limit, or vm.max_map_count, since the range splits off the guard again.
+bool Coroutine::reacquire_stack() {
+	if (mprotect(stack.sptr, stack.ssze, PROT_READ | PROT_WRITE) != 0) {
+		return false;
+	}
+	// release_stack() replaced the mapping, and its advice with it.
+	no_huge_pages(stack);
+	start_context();
+	return true;
+}
+
+void Coroutine::reset(entry_t* entry, void* arg) {
+	assert(entry != NULL);
+	this->entry = entry;
+	this->arg = arg;
+}
+
+void Coroutine::transfer(Coroutine& next) {
+	assert(this != &next);
+	fibers::CheckTlsBeforeSwitch();
+	fibers::SaveTls(&fls_data);
+	fibers::LoadTls(&next.fls_data);
+	tl.current = &next;
+	coro_transfer(&context, &next.context);
+	tl.current = this;
+}
+
+void Coroutine::run() {
+	Coroutine& current = Coroutine::current();
+	assert(!tl.release_me);
+	assert(&current != this);
+	current.transfer(*this);
+
+	if (tl.release_me) {
+		// A coroutine finished beyond the pool size: release its stack's pages. Not from inside
+		// finish(), which runs on that stack.
+		Coroutine* coro = tl.release_me;
+		tl.release_me = NULL;
+		coro->release_stack();
+	}
+}
+
+void Coroutine::finish(Coroutine& next, bool release_stack) {
+	{
+		assert(&next != this);
+		assert(&current() == this);
+		if (release_stack) {
+			assert(tl.release_me == NULL);
+			tl.released.push_back(this);
+			tl.release_me = this;
+		} else {
+			tl.fiber_pool.push_back(this);
+		}
+	}
+	this->transfer(next);
+	// Reused with its stack: continues in trampoline(), which calls entry again. (After its pages
+	// were released it never comes back here: reacquire_stack() restarts it at trampoline().)
+}
+
+void* Coroutine::bottom() const {
+	return stack.sptr;
+}
+
+void* Coroutine::top() const {
+	return static_cast<char*>(stack.sptr) + stack.ssze;
+}
