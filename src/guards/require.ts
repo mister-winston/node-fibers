@@ -69,7 +69,8 @@ const requireInProgressError = (filename: string): Error =>
 
 /**
  * The stack of an error thrown in Module._load, starting at the code that called require(): the
- * require function is a closure per module, so drop Node's loader frames above it instead.
+ * require function is a closure per module, so drop Node's loader frames above it instead
+ * (node:internal/*, and node:diagnostics_channel, through which Node 24 traces module loads).
  */
 function fromRequireCaller(error: Error): Error {
 	Error.captureStackTrace(error, moduleInternals._load);
@@ -80,7 +81,9 @@ function fromRequireCaller(error: Error): Error {
 	while (
 		userFrame >= 0 &&
 		userFrame < lines.length &&
-		/\(node:internal\/|at node:internal\//.test(lines[userFrame] ?? "")
+		/\(node:(?:internal\/|diagnostics_channel:)|at node:internal\//.test(
+			lines[userFrame] ?? "",
+		)
 	) {
 		userFrame++;
 	}
